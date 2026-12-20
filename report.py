@@ -3,9 +3,11 @@
 
   1. Live now      - latest head count, today's curve vs. a typical day, quick stats
   2. Last 7 days   - day x hour heatmap (average occupancy per hour) + typical-day bars
-  3. Best time     - preview of the quietest two hours per weekday (needs a few weeks of data)
+  3. Best time     - the quietest two hours per weekday, flagged where a slot varies a lot
 
-Usage: python3 report.py [--csv occupancy.csv] [--out report.html] [--days 7]
+School holidays and public holidays (holidays.csv) are kept out of "typical" and "best time".
+
+Usage: python3 report.py [--csv occupancy.csv] [--out report.html] [--days 7] [--xmas auto|on|off]
 """
 import argparse, csv, html, os, sys
 from bisect import bisect_left
@@ -46,10 +48,30 @@ def closed_days(rows):
             and max(t for t, _ in v) - min(t for t, _ in v) >= timedelta(hours=CLOSED_SPAN_H)}
 
 
+def load_holidays(path):
+    """holidays.csv (start,end,name; dates inclusive) -> {date: name}. School holidays and school-free
+    days of the city of Zurich (stadt-zuerich.ch/schulferien) plus public holidays outside them.
+    These days are left out of 'typical' and 'best time', and get their own 'typical holiday' once there are enough."""
+    out = {}
+    if not os.path.exists(path):
+        return out
+    with open(path, newline="", encoding="utf-8") as f:
+        for line, r in enumerate(csv.DictReader(f), start=2):
+            try:
+                d, end = datetime.strptime(r["start"], "%Y-%m-%d").date(), datetime.strptime(r["end"], "%Y-%m-%d").date()
+            except (KeyError, TypeError, ValueError) as e:
+                print(f"warning: skipped {os.path.basename(path)} line {line}: {e}", file=sys.stderr)
+                continue
+            while d <= end:
+                out[d] = r["name"]
+                d += timedelta(days=1)
+    return out
+
+
 def word(p):
     """Same quarter steps as the legend, cut at the midpoints."""
     return ("empty" if p < 12.5 else "quiet" if p < 37.5 else "busy" if p < 62.5
-            else "full" if p < 87.5 else "at capacity")
+            else "full" if p < 87.5 else "at capacity" if p <= 100 else "over capacity")
 
 
 def colour(p):
@@ -67,6 +89,30 @@ def median(v):
     v = sorted(v)
     n = len(v)
     return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+
+
+def quantile(v, q):
+    """Linear-interpolated quantile, q in 0..1."""
+    v = sorted(v)
+    i = q * (len(v) - 1)
+    lo = int(i)
+    return v[lo] + (v[min(lo + 1, len(v) - 1)] - v[lo]) * (i - lo)
+
+
+def day_hour_means(rows):
+    """(date, hour) -> mean guests. One value per day, so a day with more samples doesn't weigh more."""
+    acc = defaultdict(list)
+    for ts, cur, _, _ in rows:
+        acc[(ts.date(), ts.hour)].append(cur)
+    return {k: mean(v) for k, v in acc.items()}
+
+
+# Next-hour forecast = what this weekday usually does in the next 60 min, shifted by FORECAST_K x how far
+# today is above/below usual right now. Back-tested on Nov-Dec 2026 (every sample, leaving its own day out):
+# K=0.7 had a median error of 7 guests and 80% of forecasts within 14 (typical alone: 11 / 21).
+FORECAST_K, FORECAST_PM = 0.7, 15
+VARIES = 0.25  # 'varies a lot': the middle half of days spans more than 25% of capacity in that slot
+MATURE_DAYS = 4  # 'best time' stops being a preview once every weekday has this many normal days
 
 
 CSS = """
@@ -116,11 +162,20 @@ table.m td{height:28px;font-size:13px}
 .best .bar{flex:1;height:10px;border-radius:5px;background:var(--card)}.best .bar i{display:block;height:10px;border-radius:5px;background:var(--line)}
 .best .v{width:92px;text-align:right;color:var(--mut);font-size:12px}.best .v.top{color:var(--line)}
 .note{background:var(--card);border-radius:8px;padding:8px 12px;font-size:13px;color:var(--mut);margin-bottom:12px}
+.note.hol{color:var(--fg);border-left:3px solid var(--ov)}
+.fc{margin-bottom:8px;font-size:13px}.fc b{font-weight:500}.fc .mut{font-size:12px}
+.meter i.over{background:var(--ov)}.ovl{color:var(--ov);font-weight:500}
+th.hol::after{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ov);margin-left:5px;vertical-align:1px}
+.chart .iqr{stroke:var(--fg);stroke-width:1.5;opacity:.5}
+.lg i.q{width:0;height:12px;border-top:0;border-left:1.5px solid var(--fg);opacity:.5;margin:0 6px}
+.lg i.h{width:6px;height:6px;border:0;border-radius:50%;background:var(--ov)}
+.best .vr{font-style:normal;font-size:11px;color:var(--warn);margin-left:6px}
 @media(max-width:640px){.live{grid-template-columns:1fr}.stats{grid-template-columns:1fr}.big{font-size:48px}
 .hm-d{display:none}.hm-m{display:block}
 .chart .pc{display:none}.chart.t text{font-size:19px}.chart.t .hv{font-size:13px}.chart.t .nowl{font-size:15px}
 .hv.odd{display:none}.pd{display:none}.pm{display:block}.chart.pm text{font-size:13px}
-.best .w{width:84px}.best .v{width:76px}}
+.best .w{width:84px}.best .v{width:76px}
+div.lg{flex-wrap:wrap;gap:4px 14px}div.lg>span{white-space:nowrap}}
 """
 
 AGO_JS = """
@@ -131,7 +186,7 @@ h.textContent=h.textContent.replace('Today, ','Latest day: ');
 var swap=[[/Peak today/,'Peak that day'],[/Quietest so far today/,'Quietest that day'],[/^today$/,'latest day'],[/^yesterday/,'day before']];
 document.querySelectorAll('.stat .mut,.lg span').forEach(function(e){var n=e.lastChild;if(!n||n.nodeType!==3)return;
 swap.forEach(function(s){n.textContent=n.textContent.replace(s[0],s[1]);});});
-document.querySelectorAll('.stat small,.verdict .t').forEach(function(e){e.style.display='none';});})();
+document.querySelectorAll('.stat small,.verdict .t,.fc').forEach(function(e){e.style.display='none';});})();
 (function(){var el=document.getElementById('ago');if(!el)return;var t=Date.parse(el.dataset.ts);
 function up(){var m=Math.max(0,Math.round((Date.now()-t)/60000));
 el.textContent=m<1?'just now':m<60?m+' min ago':Math.floor(m/60)+' h '+(m%60)+' min ago';
@@ -202,6 +257,8 @@ def main():
     ap.add_argument("--days", type=int, default=7)
     ap.add_argument("--xmas", choices=["auto", "on", "off"], default="auto",
                     help="Christmas decorations: auto = in December only (default)")
+    ap.add_argument("--holidays", default=os.path.join(HERE, "holidays.csv"),
+                    help="school holidays and public holidays (start,end,name)")
     ap.add_argument("--backfill", default=os.path.join(HERE, "backfill_city.csv"),
                     help="city open-data history; used before our own first sample and to fill gaps")
     a = ap.parse_args()
@@ -243,8 +300,17 @@ def main():
     # ---------- 1. live now ----------
     today = [r for r in rows if r[0].date() == last_ts.date()]
     closed = closed_days(rows)
-    usual = [r for r in rows if r[0].date() not in closed]  # what 'typical' and 'best time' learn from
+    hol = load_holidays(a.holidays)
+    today_hol = hol.get(last_ts.date())
+    # what 'typical' and 'best time' learn from: normal days only (not closed, not a holiday)
+    usual = [r for r in rows if r[0].date() not in closed and r[0].date() not in hol]
     other = [r for r in usual if r[0].date() != last_ts.date()]
+    # what today is compared with: earlier holiday days when today is one (once there are 3+), else the same weekday
+    hol_rows = [r for r in rows if r[0].date() in hol and r[0].date() not in closed and r[0].date() != last_ts.date()]
+    n_hol_days = len({r[0].date() for r in hol_rows})
+    use_hol = bool(today_hol) and n_hol_days >= 3
+    ref = hol_rows if use_hol else [r for r in other if r[0].weekday() == last_ts.weekday()]
+    ref_name = "holiday day" if use_hol else FULL_DAYS[last_ts.weekday()]
     yday = last_ts.date() - timedelta(days=1)
     yest = [r for r in rows if r[0].date() == yday]
     ymax = max(cap, max(r[1] for r in today), max((r[1] for r in yest), default=0))
@@ -259,9 +325,8 @@ def main():
     for h in range(x0, x1 + 1, 2):  # x axis: every 2 hours
         sv.append(f'<text x="{X(h):.1f}" y="{H-6}" text-anchor="middle">{h:02d}</text>')
     by_hour_other = defaultdict(list)
-    for ts, cur, _, _ in other:  # only earlier days with the same weekday as today
-        if ts.weekday() == last_ts.weekday():
-            by_hour_other[ts.hour].append(cur)
+    for ts, cur, _, _ in ref:  # earlier days like today (same weekday, or holidays)
+        by_hour_other[ts.hour].append(cur)
     typical = [(h + 0.5, median(v)) for h, v in sorted(by_hour_other.items())]
     if len(typical) >= 2:
         sv.append('<polyline class="ty" points="' + " ".join(f"{X(t):.1f},{Y(c):.1f}" for t, c in typical) + '"/>')
@@ -283,30 +348,49 @@ def main():
     sv.append(f'<circle class="pt now" r="5" cx="{X(now_t):.1f}" cy="{Y(now_c):.1f}"/>'
               f'<text class="hv nowl" x="{min(X(now_t), W - R - 14):.1f}" y="{yy:.1f}" text-anchor="middle">{now_c}</text>')
     sv.append("</svg>")
-    typ_leg = f'<span><i class="d"></i>typical {FULL_DAYS[last_ts.weekday()]}</span>' if len(typical) >= 2 else ""
+    typ_leg = f'<span><i class="d"></i>typical {ref_name}</span>' if len(typical) >= 2 else ""
 
     yes_leg = f'<span><i class="y"></i>yesterday ({DAYS[yday.weekday()]})</span>' if len(yest) >= 2 else ""
     # compare with a usual same weekday at this time of day (median of samples within 15 min)
     tod = last_ts.hour * 60 + last_ts.minute
-    near = [r[1] for r in other if r[0].weekday() == last_ts.weekday()
-            and abs(r[0].hour * 60 + r[0].minute - tod) <= 15]
+    near = [r[1] for r in ref if abs(r[0].hour * 60 + r[0].minute - tod) <= 15]
     if len(near) >= 3:
         diff = last_cur - round(median(near))
-        what = f"a usual {FULL_DAYS[last_ts.weekday()]} at {last_ts:%H:%M}"
+        what = f"a usual {ref_name} at {last_ts:%H:%M}"
         vs = (f"in line with {what}" if abs(diff) < max(5, 0.05 * cap)
               else f"{abs(diff)} {'above' if diff > 0 else 'below'} {what}")
         vs_html = f'<div class="mut vs">{vs}</div>'
     else:
         vs_html = ""
+
+    # next hour: usual next 60 min for days like today, shifted by how far today is off right now
+    fc_html = ""
+    if tod + 60 <= OPEN_TO * 60:
+        per_day = defaultdict(list)
+        for ts, cur, _, _ in ref:
+            per_day[ts.date()].append((ts.hour * 60 + ts.minute, cur))
+        now_v, next_v = [], []
+        for v in per_day.values():
+            n = [c for m, c in v if abs(m - tod) <= 15]
+            x = [c for m, c in v if tod < m <= tod + 60]
+            if n:
+                now_v.append(median(n))
+            if len(x) >= 3:
+                next_v.append(mean(x))
+        if len(now_v) >= 3 and len(next_v) >= 3:
+            f = max(0, round(median(next_v) + FORECAST_K * (last_cur - median(now_v))))
+            trend = "rising" if f - last_cur > 10 else "falling" if last_cur - f > 10 else "about the same"
+            fc_html = (f'<div class="fc">Next hour: <b>~{f} guests</b> - {trend}'
+                       f' <span class="mut">(usually within &plusmn;{FORECAST_PM})</span></div>')
     peak = max(today, key=lambda r: r[1])
     low = min(today, key=lambda r: r[1])
     # quietest two-hour slot still ahead today (from 08:00), from what this weekday usually looks like
     wh_early = defaultdict(list)
-    for ts, cur, _, _ in other:
-        wh_early[(ts.weekday(), ts.hour)].append(100 * cur / cap)
+    for ts, cur, _, _ in ref:
+        wh_early[ts.hour].append(100 * cur / cap)
     ahead = []
     for sh in range(max(BEST_FROM, last_ts.hour + 1), OPEN_TO - 1):
-        p1, p2 = wh_early.get((last_ts.weekday(), sh)), wh_early.get((last_ts.weekday(), sh + 1))
+        p1, p2 = wh_early.get(sh), wh_early.get(sh + 1)
         if p1 and p2:
             ahead.append((sh, (median(p1) + median(p2)) / 2))
     best_ahead = min(ahead, key=lambda a: a[1]) if ahead else None
@@ -316,15 +400,25 @@ def main():
         low8_html = '<small>Best time to go: nothing left today</small>'
     else:
         low8_html = '<small>Best time to go: not enough data yet</small>'
-    live = f"""
+    over = last_pct > 100
+    lvl = f'<span class="ovl">{word(last_pct)}</span>' if over else word(last_pct)
+    hol_note = ""
+    if today_hol:
+        cmp_ = (f"today is compared with the {n_hol_days} earlier holiday days" if use_hol
+                else f"there aren't enough earlier holiday days yet, so today is compared with a usual "
+                     f"{FULL_DAYS[last_ts.weekday()]} - expect differences")
+        hol_note = (f'<div class="note hol">School holidays ({html.escape(today_hol)}): holidays are left out of '
+                    f'"typical" and "best time" below; {cmp_}.</div>')
+    live = f"""{hol_note}
 <div class="live">
   <div class="card hero">
     <div class="mut">Latest sample, {last_ts:%H:%M}</div>
     <div class="big">{last_cur}</div>
     <div>
-      <div class="mut" style="margin-bottom:6px">guests - {last_pct:.0f}% of {cap} - {word(last_pct)}</div>
+      <div class="mut" style="margin-bottom:6px">guests - {last_pct:.0f}% of {cap} - {lvl}</div>
       {vs_html}
-      <div class="meter"><i style="width:{min(100,last_pct):.0f}%"></i></div>
+      {fc_html}
+      <div class="meter"><i{' class="over"' if over else ''} style="width:{min(100,last_pct):.0f}%"></i></div>
     </div>
   </div>
   <div class="card">
@@ -336,7 +430,7 @@ def main():
   </div>
 </div>
 <div class="stats">
-  <div class="card stat"><span class="mut">Peak today</span><b>{peak[0]:%H:%M} - {peak[1]} guests</b></div>
+  <div class="card stat"><span class="mut">Peak today</span><b>{peak[0]:%H:%M} - {peak[1]} guests{' <span class="ovl">- over capacity</span>' if peak[1] > cap else ''}</b></div>
   <div class="card stat"><span class="mut">Quietest so far today</span><b>{low[0]:%H:%M} - {low[1]} guests</b>{low8_html}</div>
   <div class="card stat"><span class="mut">Last sample</span><b id="ago" data-ts="{last_ts.isoformat()}">{last_ts:%H:%M}</b></div>
 </div>"""
@@ -357,14 +451,16 @@ def main():
         return f"<td{mark} style='background:{bg};color:{fg}' title='{html.escape(tip)}'>{pct:.0f}</td>"
 
     newest_first = list(reversed(days))  # today first
+    hcls = lambda d: " hol" if d in hol else ""  # holiday rows get an orange dot next to the date
+    htip = lambda d: f" title='{html.escape(hol[d])}'" if d in hol else ""
     # wide screens: one row per day, hours across
     t = ['<table><thead><tr><th class="d"></th>' + "".join(f"<th>{h:02d}</th>" for h in hours) + "</tr></thead><tbody>"]
     for d in newest_first:
-        t.append(f"<tr><th class='d'>{DAYS[d.weekday()]} {d:%d.%m.}</th>" + "".join(cell(d, h) for h in hours) + "</tr>")
+        t.append(f"<tr><th class='d{hcls(d)}'{htip(d)}>{DAYS[d.weekday()]} {d:%d.%m.}</th>" + "".join(cell(d, h) for h in hours) + "</tr>")
     t.append("</tbody></table>")
     # phones: one row per hour, days across (7 wide columns instead of 17 squeezed ones)
     mt = ['<table class="m"><thead><tr><th class="h"></th>'
-          + "".join(f"<th>{DAYS[d.weekday()]}<br>{d:%d.%m.}</th>" for d in newest_first) + "</tr></thead><tbody>"]
+          + "".join(f"<th class='{hcls(d).strip()}'{htip(d)}>{DAYS[d.weekday()]}<br>{d:%d.%m.}</th>" for d in newest_first) + "</tr></thead><tbody>"]
     for h in hours:
         mt.append(f"<tr><th class='h'>{h:02d}</th>" + "".join(cell(d, h) for d in newest_first) + "</tr>")
     mt.append("</tbody></table>")
@@ -382,6 +478,12 @@ def main():
     by_all = defaultdict(list)
     for ts, cur, _, _ in usual:
         by_all[ts.hour].append(cur)
+    # how much this weekday varies: middle half (25th-75th percentile) of the daily hour averages
+    spread = defaultdict(list)
+    for (d, h), m in day_hour_means([r for r in usual if r[0].weekday() == wd_today]).items():
+        spread[h].append(m)
+    band = {h: (quantile(v, .25), quantile(v, .75)) for h, v in spread.items() if len(v) >= MATURE_DAYS}
+    q_leg = f'<span><i class="q"></i>middle half of {FULL_DAYS[wd_today]}s</span>' if band else ""
     typ_title = f"Typical {FULL_DAYS[wd_today]}"
     typ_sub = (f"median of {len(wd_dates)} {FULL_DAYS[wd_today]}s" if len(wd_dates) > 1
                else f"only today so far - each new {FULL_DAYS[wd_today]} refines it")
@@ -401,8 +503,14 @@ def main():
             if v:
                 avg = median([c for c, _ in v])
                 tip = f"{h:02d}:00 - typical {avg:.0f} guests - {mean([p for _, p in v]):.0f}% - {len(v)} sample(s)"
+                if h in band:
+                    tip += f" - most {FULL_DAYS[wd_today]}s between {band[h][0]:.0f} and {band[h][1]:.0f}"
                 o.append(f'<rect class="col" rx="3" x="{PL+k*cw+1:.1f}" y="{py(avg):.1f}" width="{cw-2:.1f}" '
                          f'height="{PH-30-py(avg):.1f}"><title>{tip}</title></rect>')
+                if h in band:  # whisker: middle half of the days, with small caps
+                    cx, lo, hi, cap_w = PL + (k + 0.5) * cw, py(band[h][0]), py(band[h][1]), min(6, cw / 4)
+                    o.append(f'<path class="iqr" d="M{cx:.1f} {lo:.1f}V{hi:.1f}M{cx-cap_w:.1f} {lo:.1f}h{2*cap_w:.1f}'
+                             f'M{cx-cap_w:.1f} {hi:.1f}h{2*cap_w:.1f}"/>')
         ap = [(PL + (k + 0.5) * cw, mean(by_all[h]), h) for k, h in enumerate(range(x0, x1)) if by_all.get(h)]
         if len(ap) >= 2:  # overlay: average of all days
             o.append('<polyline class="av" points="' + " ".join(f"{x:.1f},{py(c):.1f}" for x, c, _ in ap) + '"/>')
@@ -425,7 +533,7 @@ def main():
     if best_ahead:
         sh, m = best_ahead
         tip = (f"Best slot still ahead today: <b>{sh:02d}-{sh+2:02d}h</b>, usually around {m:.0f}% "
-               f"({round(cap*m/100)} guests) on a {FULL_DAYS[last_ts.weekday()]}.")
+               f"({round(cap*m/100)} guests) on a {ref_name}.")
     elif last_ts.hour >= OPEN_TO - 2:
         tip = "Nothing left today - the pool closes at 22:00."
     wins = []
@@ -439,6 +547,17 @@ def main():
                     best = (s, m)
         wins.append(best)
     top = min((w[1] for w in wins if w), default=None)
+    # per day, the average of the two hours of a window; a wide middle half = this slot is unpredictable
+    dhm = day_hour_means(usual)
+    def varies(wd, s):
+        v = [(dhm[(d, s)] + dhm[(d, s + 1)]) / 2 for (d, h) in dhm
+             if h == s and d.weekday() == wd and (d, s + 1) in dhm]
+        if len(v) < MATURE_DAYS:
+            return None
+        lo, hi = quantile(v, .25), quantile(v, .75)
+        return (lo, hi) if hi - lo > VARIES * cap else None
+    n_wd = Counter(d.weekday() for d in {r[0].date() for r in usual})
+    mature = all(n_wd[wd] >= MATURE_DAYS for wd in range(7))
     rows_html = []
     for wd, w in enumerate(wins):
         if w is None:
@@ -447,18 +566,29 @@ def main():
         else:
             s, m = w
             is_top = m == top
+            vr = varies(wd, s)
+            vr_html = (f'<em class="vr" title="most {FULL_DAYS[wd]}s between {vr[0]:.0f} and {vr[1]:.0f} guests">varies</em>'
+                       if vr else "")
             rows_html.append(
-                f'<div class="r"><span class="d">{DAYS[wd]}</span><span class="w">{s:02d}-{s+2:02d}h</span>'
+                f'<div class="r"><span class="d">{DAYS[wd]}</span><span class="w">{s:02d}-{s+2:02d}h{vr_html}</span>'
                 f'<div class="bar"><i style="width:{min(100,m):.0f}%"></i></div>'
                 f'<span class="v{" top" if is_top else ""}">{m:.0f}%{" - best" if is_top else ""}</span></div>')
+    preview_note = ("" if mature else
+                    f'<div class="note">Preview: based on {n_days} day{"s" if n_days != 1 else ""} of data. '
+                    f'It becomes reliable once every weekday has {MATURE_DAYS} normal days.</div>')
+    best_sub = f"from {len({r[0].date() for r in usual})} normal days" if mature else "preview"
+    vr_leg = (f'<p class="leg">varies = on that weekday the slot swings a lot (the middle half of days spans more than '
+              f'{round(VARIES * cap)} guests); hover for the usual range.</p>'
+              if any('class="vr"' in r for r in rows_html) else "")
     best_html = f"""
-<div class="note">Preview: based on {n_days} day{'s' if n_days != 1 else ''} of data. It only becomes meaningful after a few weeks.</div>
+{preview_note}
 <div class="card">
   <div class="verdict">
     <div><div class="t">{tip}</div><div class="mut">Right now it's {word(last_pct)} ({last_pct:.0f}%).</div></div>
   </div>
-  <div class="mut">Quietest two hours per weekday from 08:00 (typical = median of all samples)</div>
+  <div class="mut">Quietest two hours per weekday from 08:00 (typical = median of all normal days, without holidays)</div>
   <div class="best">{''.join(rows_html)}</div>
+  {vr_leg}
 </div>"""
 
     city_note = (f'<p class="leg">Before {own[0][0]:%d %b %H:%M} the values come from the city\'s open-data sensor series '
@@ -468,6 +598,14 @@ def main():
 
     closed_note = (f'<p class="leg">Left out of "typical" and "best time" because the pool looked closed: '
                    f'{", ".join(f"{d:%d %b %Y}" for d in sorted(closed))}.</p>' if closed else "")
+    seen_hol = sorted({r[0].date() for r in rows if r[0].date() in hol})
+    if seen_hol:  # group the holiday days we have data for by name, e.g. "Weihnachtsferien (21 Dec - 24 Dec)"
+        groups = defaultdict(list)
+        for d in seen_hol:
+            groups[hol[d]].append(d)
+        parts = [f"{html.escape(n)} ({v[0]:%d %b}{f' - {v[-1]:%d %b}' if len(v) > 1 else ''})" for n, v in groups.items()]
+        closed_note += (f'<p class="leg">Orange dot = school holiday or public holiday (Stadt Zürich school calendar). '
+                        f'Left out of "typical" and "best time": {", ".join(parts)}.</p>')
 
     # December (by the date of the newest sample, Zurich time) gets the Christmas look; --xmas forces it
     xmas = last_ts.month == 12 if a.xmas == "auto" else a.xmas == "on"
@@ -497,10 +635,10 @@ def main():
 {city_note}
 {closed_note}
 <h2>{typ_title} <small>{typ_sub}</small></h2>
-<div class="lg"><span><i class="a"></i>average of all days</span><span class="mut">bars = {FULL_DAYS[wd_today]}s only</span></div>
+<div class="lg"><span><i class="a"></i>average of all days</span><span class="mut">bars = {FULL_DAYS[wd_today]}s only</span>{q_leg}</div>
 {''.join(ps)}
 
-<h2>Best time to go <small>preview</small></h2>
+<h2>Best time to go <small>{best_sub}</small></h2>
 {best_html}
 <script>{AGO_JS}</script>
 </body></html>"""

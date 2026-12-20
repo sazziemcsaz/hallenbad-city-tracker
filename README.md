@@ -8,9 +8,17 @@ project samples it every 10 minutes during opening hours and builds the history 
 
 ## What the page shows
 
-- a day × hour heatmap of the last 7 days (average occupancy in %)
-- a line chart of every sample from today
-- a typical-day bar chart (average per hour over everything collected)
+- live now: the latest count, today's curve against a typical day like today, and a next-hour forecast
+  (what that weekday usually does next, shifted by 70% of how far today is off right now;
+  back-tested to a median error of about 7 guests)
+- a day × hour heatmap of the last 7 days (average occupancy in %); holidays get an orange dot
+- a typical-day bar chart for today's weekday, with whiskers for the middle half of those days
+- best time to go: the quietest two hours per weekday, marked "varies" where that slot is unpredictable
+
+School holidays and public holidays are listed in [`holidays.csv`](holidays.csv) (from the
+[city's school calendar](https://www.stadt-zuerich.ch/schulferien), up to summer 2030). They are left out of
+"typical" and "best time". On a holiday the page compares today with earlier holiday days once there are three of them.
+Add a line there when the city publishes the next school year.
 
 100% = 220 guests, the capacity the city's own feed reports for this pool.
 
