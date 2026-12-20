@@ -142,12 +142,66 @@ up();setInterval(up,30000);})();
 setTimeout(function(){location.replace(location.pathname+'?r='+Date.now());},300000);
 """.replace("__FROM__", str(OPEN_FROM)).replace("__TO__", str(OPEN_TO))
 
+# ---------- December only: Christmas decorations (lights, tree, snow) ----------
+# Purely decorative: the chart colours stay the same, everything is aria-hidden, and the
+# animations stop for visitors who ask their device to reduce motion.
+XMAS_CSS = """
+:root{--xr:#c0392b;--xg:#1e7a4c;--xgold:#d4a017}
+@media(prefers-color-scheme:dark){:root{--xr:#e5675a;--xg:#4cb67f;--xgold:#f0c24a}}
+.xhead{position:relative;padding-top:26px}
+.lights{position:absolute;top:0;left:0;width:100%;height:26px;overflow:visible}
+.lights circle{animation:tw 2.4s ease-in-out infinite}
+.lights circle:nth-child(3n){animation-delay:.8s}.lights circle:nth-child(3n+1){animation-delay:1.6s}
+@keyframes tw{0%,100%{opacity:1}50%{opacity:.35}}
+h1 .tree{display:inline-block;margin-left:8px;transform:translateY(1px)}
+.greet{display:inline-block;margin:0 0 12px;padding:5px 12px;border-radius:999px;font-size:13px;
+  background:color-mix(in srgb,var(--xg) 12%,transparent);color:var(--xg)}
+.card{position:relative}
+.live .card:first-child::after{content:"";position:absolute;top:-6px;left:10px;right:10px;height:12px;border-radius:8px;
+  background:#fff;box-shadow:0 1px 0 rgba(0,0,0,.06);opacity:.95}
+@media(prefers-color-scheme:dark){.live .card:first-child::after{background:#dfe7ee;opacity:.85}}
+h2::before{content:"\\2744";color:var(--line);opacity:.55;font-size:12px;margin-right:7px;vertical-align:1px}
+.snow{position:fixed;inset:0;pointer-events:none;z-index:0;overflow:hidden}
+.snow i{position:absolute;top:-10px;border-radius:50%;background:var(--line);opacity:.18;animation:fall linear infinite}
+@keyframes fall{to{transform:translate(var(--dx),105vh)}}
+body>*:not(.snow){position:relative;z-index:1}
+@media(prefers-reduced-motion:reduce){.lights circle{animation:none}.snow{display:none}}
+"""
+
+
+def xmas_parts():
+    """HTML for the December decorations: (snow, lights, tree). Fixed seed, so the page
+    doesn't change from one sample to the next just because the snowflakes moved."""
+    import random
+    rnd = random.Random(4)
+    cols = ["var(--xr)", "var(--xgold)", "var(--xg)", "var(--line)"]
+    n = 22
+    dots = "".join(
+        f'<circle cx="{1 + i * 98 / (n - 1):.1f}%" cy="{8 + 7 * abs(((i % 6) - 2.5) / 2.5):.1f}" r="4" fill="{cols[i % 4]}"/>'
+        for i in range(n))
+    lights = f'<svg class="lights" aria-hidden="true">{dots}</svg>'
+    tree = ('<svg class="tree" width="18" height="20" viewBox="0 0 18 20" aria-hidden="true">'
+            '<path d="M9 1l2 3h-1.2l3 4h-1.5l3.5 5H3.2l3.5-5H5.2l3-4H7z" fill="var(--xg)"/>'
+            '<rect x="7.6" y="13" width="2.8" height="3" fill="#8b5a2b"/>'
+            '<circle cx="9" cy="1.3" r="1.3" fill="var(--xgold)"/>'
+            '<circle cx="7" cy="10" r=".9" fill="var(--xr)"/><circle cx="11.2" cy="7.5" r=".9" fill="var(--xgold)"/></svg>')
+    flakes = []
+    for _ in range(40):
+        s = rnd.choice([3, 4, 5, 6])
+        flakes.append(f'<i style="left:{rnd.uniform(0, 100):.1f}%;width:{s}px;height:{s}px;'
+                      f'animation-duration:{rnd.uniform(9, 18):.1f}s;animation-delay:-{rnd.uniform(0, 18):.1f}s;'
+                      f'--dx:{rnd.uniform(-40, 40):.0f}px"></i>')
+    snow = f'<div class="snow" aria-hidden="true">{"".join(flakes)}</div>'
+    return snow, lights, tree
+
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--csv", default=os.path.join(HERE, "occupancy.csv"))
     ap.add_argument("--out", default=os.path.join(HERE, "report.html"))
     ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--xmas", choices=["auto", "on", "off"], default="auto",
+                    help="Christmas decorations: auto = in December only (default)")
     ap.add_argument("--backfill", default=os.path.join(HERE, "backfill_city.csv"),
                     help="city open-data history; used before our own first sample and to fill gaps")
     a = ap.parse_args()
@@ -415,11 +469,21 @@ def main():
     closed_note = (f'<p class="leg">Left out of "typical" and "best time" because the pool looked closed: '
                    f'{", ".join(f"{d:%d %b %Y}" for d in sorted(closed))}.</p>' if closed else "")
 
+    # December (by the date of the newest sample, Zurich time) gets the Christmas look; --xmas forces it
+    xmas = last_ts.month == 12 if a.xmas == "auto" else a.xmas == "on"
+    title = f"<h1>{html.escape(name)} - Occupancy</h1>"
+    css = CSS
+    if xmas:
+        snow, lights, tree = xmas_parts()
+        title = (f'{snow}<div class="xhead">{lights}<h1>{html.escape(name)} - Occupancy{tree}</h1></div>\n'
+                 f'<span class="greet">Merry Christmas</span>')
+        css = CSS + XMAS_CSS
+
     page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{html.escape(name)} occupancy</title>
-<style>{CSS}</style></head><body>
-<h1>{html.escape(name)} - occupancy</h1>
+<title>{html.escape(name)} Occupancy</title>
+<style>{css}</style></head><body>
+{title}
 <p class="s">Zurich time - {len(own)} own samples{f" + {len(city) + len(filled)} city sensor readings" if city or filled else ""} since {rows[0][0]:%d %b %Y}, last sample {last_ts:%d %b %H:%M}</p>
 
 <h2>Live now</h2>
